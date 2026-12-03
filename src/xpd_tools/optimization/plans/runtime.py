@@ -89,6 +89,73 @@ def _stop_pump(pump: Any):
         raise
 
 
+def _batch_stop_pumps(pumps: Sequence[Any]):
+    """Send STOP to all pumps concurrently, collecting per-pump errors.
+    
+    Dispatches STOP to every pump before waiting for any confirmation, ensuring
+    no pump remains undispatched if another fails. Verifies each pump's infusing
+    status changed to False. Preserves RunEngineControlException (stop/abort)
+    precedence when aggregating errors.
+    """
+    unique = _unique_devices(pumps)
+    if not unique:
+        return
+    
+    # Phase 1: Dispatch all STOP triggers concurrently, catching per-pump failures
+    group = f"stop_{uuid4().hex}"
+    dispatch_errors: list[tuple[Any, Exception]] = []
+    pending_pumps: list[Any] = []
+    
+    for pump in unique:
+        try:
+            yield from bps.trigger(pump.pump_stop, group=group)
+            pending_pumps.append(pump)
+        except RunEngineControlException as exc:
+            # stop/abort during dispatch: preserve precedence, re-raise at end
+            dispatch_errors.append((pump, exc))
+        except Exception as exc:
+            # Technical dispatch failure: collect and continue
+            dispatch_errors.append((pump, exc))
+            logger.exception("Failed to dispatch STOP to pump %s", pump)
+    
+    # Phase 2: Wait for all successfully-dispatched STOP confirmations
+    if pending_pumps:
+        try:
+            yield from bps.wait(group=group)
+        except RunEngineControlException as exc:
+            # stop/abort during wait: preserve precedence
+            dispatch_errors.append((None, exc))
+        except Exception as exc:
+            # Confirmation failure: still attempt status verification
+            dispatch_errors.append((None, exc))
+            logger.exception("Failed to wait for STOP confirmations")
+    
+    # Phase 3: Verify all pumps stopped (sequential, but handles earlier failures)
+    verification_errors: list[tuple[Any, Exception]] = []
+    for pump in pending_pumps:
+        try:
+            yield from bps.wait_for(
+                pump.infusing, expected_value=False, timeout=10
+            )
+        except RunEngineControlException as exc:
+            # stop/abort during verification: preserve precedence
+            verification_errors.append((pump, exc))
+        except Exception as exc:
+            # Verification failure: collect and continue
+            verification_errors.append((pump, exc))
+            logger.exception("Failed to verify pump %s stopped", pump)
+    
+    # Phase 4: Aggregate and report errors with proper precedence
+    all_errors = dispatch_errors + verification_errors
+    if all_errors:
+        # RunEngineControlException (stop/abort) takes precedence - re-raise immediately
+        for pump, exc in all_errors:
+            if isinstance(exc, RunEngineControlException):
+                raise exc
+        # If only technical failures, raise first one with others logged
+        raise all_errors[0][1]
+
+
 def _enable_disabled_ultras(pumps: Sequence[Any]):
     """Re-enable an Ultra pump whose communication is disabled, as its old
     set_infuse2 did: a disabled Ultra never reports Infusing. DDS pumps are left
