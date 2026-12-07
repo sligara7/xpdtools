@@ -8,6 +8,7 @@ reached.
 """
 
 import asyncio
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from functools import cached_property
 from math import isclose
@@ -21,6 +22,7 @@ from ophyd_async.core import (
     EnabledDisabled,
     EnableDisable,
     FlyableLogic,
+    KICKED_OFF,
     FlyMotorInfo,
     MovableLogic,
     SignalR,
@@ -31,18 +33,19 @@ from ophyd_async.core import (
     StandardReadable,
     StrictEnum,
     TimeoutCalculator,
+    WatcherUpdate,
     callback_on_mock_put,
     default_mock_class,
     derived_signal_r,
-    error_if_none,
     set_mock_value,
     soft_signal_r_and_setter,
     soft_signal_rw,
     wait_for_value,
+    watch_readback,
 )
 from ophyd_async.core import StandardReadableFormat as Format
 from ophyd_async.epics.core import epics_signal_r, epics_signal_rw, epics_signal_w
-from ophyd_async.epics.motor import MotorFlyCtx, MotorLimitsError
+from ophyd_async.epics.motor import MotorLimitsError, MotorPrepareCtx
 
 RECONNECT_MESSAGE = (
     "Psylotech controller is not connected. Click the button in LabView to "
@@ -110,7 +113,7 @@ class PsylotechMovableLogic(MovableLogic[float]):
     async def disable_actuators(self) -> None:
         await self.actuator_enable.set(EnableDisable.DISABLE)
 
-    async def stop(self) -> None:
+    async def ensure_stopped(self) -> None:
         """Stop the axis, but only if it is moving.
 
         Stage and unstage also call this, so it must not touch an idle axis,
@@ -195,11 +198,13 @@ class PsylotechAxialLogic(PsylotechMovableLogic):
 
 @dataclass
 class PsylotechRotationLogic(
-    PsylotechMovableLogic, FlyableLogic[FlyMotorInfo, MotorFlyCtx]
+    PsylotechMovableLogic, FlyableLogic[FlyMotorInfo, MotorPrepareCtx]
 ):
     """Combined move + fly logic for the Psylotech rotation axis."""
 
-    async def on_prepare(self, value: FlyMotorInfo) -> MotorFlyCtx:
+    async def prepare_to_fly(
+        self, name: str, value: FlyMotorInfo, previous_ctx: MotorPrepareCtx | None
+    ) -> AsyncGenerator[MotorPrepareCtx | WatcherUpdate, None]:
         """Move to the beginning of the run-up distance ready for a fly scan."""
         max_velocity = await self.max_velocity.get_value()
         if value.speed > max_velocity:
@@ -212,6 +217,12 @@ class PsylotechRotationLogic(
         await asyncio.gather(
             self.check_move(ramp_up_start_pos), self.check_move(ramp_down_end_pos)
         )
+        yield MotorPrepareCtx(
+            start=ramp_up_start_pos,
+            end=ramp_down_end_pos,
+            acceleration_time=self.acceleration_time,
+            timeout=value.timeout,
+        )
         # Move to the run-up start at maximum velocity. The actuators stay powered
         # from here until the fly move is complete, so kickoff starts at once.
         try:
@@ -219,13 +230,18 @@ class PsylotechRotationLogic(
             old_position = await self.readback.get_value()
             timeout = await self.calculate_timeout(old_position, ramp_up_start_pos)
             await self.enable_actuators()
-            await self.go_to(ramp_up_start_pos, lambda: timeout)
+            async with AsyncStatus(
+                self.go_to(ramp_up_start_pos, lambda: timeout)
+            ) as status:
+                async for update in watch_readback(
+                    self, status, target=ramp_up_start_pos, initial=old_position
+                ):
+                    yield update
             # Set the velocity we will use for the fly scan
             await self.velocity.set(value.speed)
         except BaseException:
             await self.disable_actuators()
             raise
-        return MotorFlyCtx(fly_info=value)
 
     async def _fly_move(self, target: float, timeout: float) -> None:
         """Run the fly move with the actuators already powered, then power down."""
@@ -235,35 +251,34 @@ class PsylotechRotationLogic(
         finally:
             await self.disable_actuators()
 
-    async def on_kickoff(self, ctx: MotorFlyCtx) -> MotorFlyCtx:
-        """Begin moving the axis from the prepared position to the final position."""
-        target = ctx.fly_info.ramp_down_end_pos(self.acceleration_time)
+    async def fly(
+        self, ctx: MotorPrepareCtx
+    ) -> AsyncGenerator[KICKED_OFF | WatcherUpdate, None]:
+        """Move the axis from the prepared position to the final position."""
+        target = ctx.end
         try:
             # The fly move bypasses the move checks, so repeat them here: the
             # controller may have disconnected since prepare succeeded.
             await self.check_move(target)
             if await self.actuator_enabled.get_value() != EnabledDisabled.ENABLED:
                 await self.enable_actuators()
-            if ctx.fly_info.timeout == CALCULATE_TIMEOUT:
+            if ctx.timeout == CALCULATE_TIMEOUT:
                 initial = await self.readback.get_value()
                 timeout = await self.calculate_timeout(initial, target)
             else:
-                timeout = ctx.fly_info.timeout
+                timeout = ctx.timeout
         except BaseException:
             await self.disable_actuators()
             raise
-        ctx.status = AsyncStatus(self._fly_move(target, timeout))  # pyright: ignore[reportArgumentType]
-        # Wait out the run-up so the axis is at constant velocity before kickoff()
-        # returns, as ophyd_async's Motor does.
-        await asyncio.sleep(self.acceleration_time)
-        return ctx
-
-    async def on_complete(self, ctx: MotorFlyCtx) -> None:
-        """Block until the axis reaches the fly-scan end position."""
-        status = error_if_none(
-            ctx.status, f"kickoff for {self.readback.name} not called."
-        )
-        await status
+        async with AsyncStatus(self._fly_move(target, timeout)) as status:
+            # Wait out the run-up so the axis is at constant velocity before
+            # kickoff() returns, as ophyd_async's Motor does.
+            await asyncio.sleep(self.acceleration_time)
+            yield KICKED_OFF
+            async for update in watch_readback(
+                self, status, target=target, initial=ctx.start
+            ):
+                yield update
 
 
 class PsylotechMock(DeviceMock["Psylotech"]):
@@ -346,7 +361,9 @@ class _PsylotechAxis(StandardMovable[float], StandardReadable):
         }
 
 
-class PsylotechRotation(_PsylotechAxis, StandardFlyable[FlyMotorInfo, MotorFlyCtx]):
+class PsylotechRotation(
+    _PsylotechAxis, StandardFlyable[FlyMotorInfo, MotorPrepareCtx]
+):
     """The Psylotech rotation axis.
 
     It provides the same signals as an EPICS motor record that
@@ -401,17 +418,9 @@ class PsylotechRotation(_PsylotechAxis, StandardFlyable[FlyMotorInfo, MotorFlyCt
         super().__init__(prefix, shared, "RotationJogRate", name)
 
     @cached_property
-    def _logic(self) -> PsylotechRotationLogic:
-        """The combined move + fly logic, shared by movable_logic and flyable_logic."""
+    def logic(self) -> PsylotechRotationLogic:
+        """The combined move + fly logic."""
         return PsylotechRotationLogic(**self._movable_logic_args())
-
-    @cached_property
-    def movable_logic(self) -> PsylotechRotationLogic:
-        return self._logic
-
-    @cached_property
-    def flyable_logic(self) -> PsylotechRotationLogic:
-        return self._logic
 
 
 class PsylotechAxial(_PsylotechAxis):
@@ -467,7 +476,7 @@ class PsylotechAxial(_PsylotechAxis):
         super().__init__(prefix, shared, "AxialJogRate", name)
 
     @cached_property
-    def movable_logic(self) -> PsylotechAxialLogic:
+    def logic(self) -> PsylotechAxialLogic:
         return PsylotechAxialLogic(
             **self._movable_logic_args(),
             high_limit=self.high_limit_travel,
@@ -530,8 +539,8 @@ class PsylotechLoadLogic(MovableLogic[float]):
     #: Longest the whole move may take, in seconds.
     move_timeout: float | None
 
-    async def stop(self) -> None:
-        await self.axial.stop()
+    async def ensure_stopped(self) -> None:
+        await self.axial.ensure_stopped()
 
     async def _check_load(self, load: float, what: str) -> None:
         high, low = await asyncio.gather(
@@ -739,11 +748,11 @@ class PsylotechLoad(StandardMovable[float], StandardReadable):
         return Location(setpoint=load, readback=load)
 
     @cached_property
-    def movable_logic(self) -> PsylotechLoadLogic:
+    def logic(self) -> PsylotechLoadLogic:
         return PsylotechLoadLogic(
             setpoint=self.target_load,
             readback=self.load,
-            axial=self.axial.movable_logic,
+            axial=self.axial.logic,
             in_tolerance=self.in_tolerance,
             settle_time=self.settle_time,
             high_limit=self.high_limit,

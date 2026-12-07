@@ -1,14 +1,16 @@
 """Flyer classes for XPD beamline at NSLS-II."""
 
 import asyncio
-from collections.abc import Awaitable
+from collections.abc import AsyncGenerator, Awaitable
 from typing import Any
 
 from nslsii.ophyd_async.devices import Xspress3Detector
 from ophyd_async.core import (
+    KICKED_OFF,
     ConfinedModel,
     FlyableLogic,
     FlyMotorInfo,
+    WatcherUpdate,
     wait_for_value,
 )
 from ophyd_async.epics.adkinetix import KinetixDetector
@@ -182,7 +184,13 @@ class SingleAxisFlyableLogic(FlyableLogic[SingleAxisFlyscanInfo, None]):
         self.calc = panda.calc[panda_encoder]  # type: ignore
         self.pulse = panda.pulse[1]
 
-    async def on_prepare(self, value: SingleAxisFlyscanInfo):
+    async def prepare_to_fly(
+        self,
+        name: str,
+        value: SingleAxisFlyscanInfo,
+        previous_ctx: None,
+    ) -> AsyncGenerator[None | WatcherUpdate, None]:
+        yield None  # no context to carry from prepare to fly
         pcomp = self.pcomp
         pulse = self.pulse
         calc = self.calc
@@ -255,14 +263,15 @@ class SingleAxisFlyableLogic(FlyableLogic[SingleAxisFlyscanInfo, None]):
                 coros.append(self.panda.ttlout[ttl_out].val.set("ZERO"))  # type: ignore
         return coros
 
-    async def on_kickoff(self, ctx: None) -> None:
+    async def fly(self, ctx: None) -> AsyncGenerator[KICKED_OFF | WatcherUpdate, None]:
         await wait_for_value(self.pcomp.active, True, timeout=1)
-
-    async def on_complete(self, ctx: None) -> None:
+        yield KICKED_OFF
         await wait_for_value(self.pcomp.active, False, timeout=None)
 
-    async def on_stop(self):
-        await wait_for_value(self.pcomp.active, False, timeout=1)
+    async def ensure_stopped(self) -> None:
+        # PCAP enables position compare, so the PandA's own unstage (disarm) stops
+        # it. The flyer is unstaged before the PandA, so it must not wait here.
+        pass
 
 
 def calculate_move_time_for_flyscan(

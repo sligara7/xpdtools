@@ -31,7 +31,7 @@ dependencies = [
   "bluesky-tiled-plugins>=2.0.13",
   "ipython>=9.15.0",
   "nslsii>=0.13.1,<0.14",
-  "ophyd-async[ca,pva]>=0.21.5,<0.22",
+  "ophyd-async[ca,pva]>=0.22.0,<0.23",
   "redis-json-dict>=0.2.2",
   "rich>=15.0.0",
   "tiled[client]>=0.2.12",
@@ -40,7 +40,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-  "ophyd-async[ca,pva,sim]>=0.21.5,<0.22",
+  "ophyd-async[ca,pva,sim]>=0.22.0,<0.23",
   "inflection",
   "import-linter",
   "numpydoc",

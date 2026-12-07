@@ -293,12 +293,18 @@ def _flyscan_info(**kwargs) -> SingleAxisFlyscanInfo:
     )
 
 
+async def _prepare(panda: HDFPandaWithCalc, info: SingleAxisFlyscanInfo) -> None:
+    flyer = SingleAxisFlyableLogic(panda, 1).with_device()
+    await flyer.stage()
+    await flyer.prepare(info)
+
+
 async def test_prepare_routes_ttls(panda: HDFPandaWithCalc):
     routes = [
         TtlRoute(ttl_out=3, divisor=1),
         TtlRoute(ttl_out=1, divisor=4, div_block=1),
     ]
-    await SingleAxisFlyableLogic(panda, 1).on_prepare(_flyscan_info(ttl_routes=routes))
+    await _prepare(panda, _flyscan_info(ttl_routes=routes))
 
     assert await panda.ttlout[3].val.get_value() == "PULSE1.OUT"
     assert await panda.ttlout[1].val.get_value() == "DIV1.OUTD"
@@ -325,7 +331,7 @@ def test_ttl_route_rejects_inconsistent_divisor(kwargs):
 
 
 async def test_prepare_without_routes_leaves_ttls(panda: HDFPandaWithCalc):
-    await SingleAxisFlyableLogic(panda, 1).on_prepare(_flyscan_info())
+    await _prepare(panda, _flyscan_info())
     assert [await panda.ttlout[n].val.get_value() for n in (1, 2, 3)] == [
         "DIV1.OUTD",
         "DIV2.OUTD",

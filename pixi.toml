@@ -20,7 +20,7 @@ xpd-tools = { path = ".", editable = true }
 # pyepics), a second EPICS base beside epicscorelibs that crashes Python at exit.
 bluesky = ">=1.15.1"
 nslsii = ">=0.13.1, <0.14"
-ophyd-async = { version = ">=0.21.5, <0.22", extras = ["ca", "pva"] }
+ophyd-async = { version = ">=0.22.0, <0.23", extras = ["ca", "pva"] }
 hdf5plugin = ">=7.1.0, <8"
 papermill = ">=2.7.0, <3"
 
